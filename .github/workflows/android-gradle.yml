@@ -194,7 +194,7 @@ jobs:
           while IFS= read -r line; do
             line="${line%$'\r'}"; [ -z "$line" ] && continue
             [[ "$line" =~ ^[A-Z][A-Z0-9_]*= ]] || { echo "::error::build-env line is not NAME=value: $line"; exit 1; }
-            export "$line"
+            export "${line?}"
           done <<< "$BUILD_ENV"
           ./gradlew "$BUILD_TASK" -P"$NAME_PROP=$V" -P"$CODE_PROP=$CODE" --stacktrace
           rm -f "$RUNNER_TEMP/release.keystore"
@@ -206,17 +206,20 @@ jobs:
           ASSETS: ${{ steps.v.outputs.assets }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2012 # newest build-tools version: ls | sort -V is intended
           SIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner
           ls -1 "$APK_DIR"
           mkdir -p dist
           COUNT=$(jq length <<< "$ASSETS")
           while IFS=$'\t' read -r arch file fixed; do
             if [ "$COUNT" = 1 ]; then
-              mapfile -t apks < <(ls "$APK_DIR"/*.apk)
+              shopt -s nullglob; apks=("$APK_DIR"/*.apk); shopt -u nullglob
               [ "${#apks[@]}" = 1 ] || { echo "::error::expected one APK in $APK_DIR, found ${#apks[@]}"; exit 1; }
               src="${apks[0]}"
             else
-              src=$(ls "$APK_DIR"/*-"$arch"-release*.apk | head -1)
+              matches=("$APK_DIR"/*-"$arch"-release*.apk)
+              src="${matches[0]}"
+              [ -f "$src" ] || { echo "::error::no $arch APK in $APK_DIR"; exit 1; }
             fi
             case "$src" in *unsigned*) echo "::error::$src is unsigned"; exit 1;; esac
             CERT=$("$SIGNER" verify --print-certs "$src" | awk '/certificate SHA-256 digest/ {print $NF; exit}')
@@ -228,7 +231,7 @@ jobs:
             echo "OK $file ($arch)"
           done < <(jq -r '.[] | [.arch, .file, .fixedFile] | @tsv' <<< "$ASSETS")
           unzip -l "dist/$(jq -r '.[0].file' <<< "$ASSETS")" | grep -E ' lib/' | head -5 || echo "No native libraries."
-          cd dist && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la
+          cd dist && sha256sum -- *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la
 
       - name: Release notes (CHANGELOG.md)
         env:
@@ -317,9 +320,9 @@ jobs:
             (cd dist && sha256sum -c SHA256SUMS.txt)
             exit 0
           fi
-          if [ "$CHANNEL" = beta ]; then FLAGS="--prerelease --latest=false"; else FLAGS="--latest"; fi
+          if [ "$CHANNEL" = beta ]; then FLAGS=(--prerelease --latest=false); else FLAGS=(--latest); fi
           gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt --repo "$RELEASES_REPO" \
-            --title "$APP_NAME $V" --notes-file "$RUNNER_TEMP/notes.md" $FLAGS
+            --title "$APP_NAME $V" --notes-file "$RUNNER_TEMP/notes.md" "${FLAGS[@]}"
 
       - name: Site — latest.json, beta.json and download links
         if: ${{ !inputs.dry-run }}
@@ -380,7 +383,7 @@ jobs:
           check() { curl -sf "https://yallapps.github.io/$SITE_PATH/$1?verify=$RANDOM" | jq -r .version; }
           files="beta.json"; [ "$CHANNEL" = stable ] && files="beta.json latest.json"
           for f in $files; do
-            for i in $(seq 1 30); do
+            for _ in $(seq 1 30); do
               got=$(check "$f" || true)
               [ "$got" = "$V" ] && { echo "OK $f = $V"; continue 2; }
               sleep 30

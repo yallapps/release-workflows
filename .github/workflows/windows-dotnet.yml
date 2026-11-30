@@ -176,7 +176,7 @@ jobs:
             # Fixed name for releases/latest/download/<name> permanent links.
             if [ -n "$fixed" ]; then cp "dist/$file" "dist/$fixed"; fi
           done < <(jq -r '.[] | [.arch, .file, .fixedFile] | @tsv' <<< "$ASSETS")
-          cd dist && sha256sum *.exe > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la
+          cd dist && sha256sum -- *.exe > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la
 
       - name: Release notes (CHANGELOG.md)
         env:
@@ -278,9 +278,9 @@ jobs:
             (cd dist && sha256sum -c SHA256SUMS.txt)
             exit 0
           fi
-          if [ "$CHANNEL" = stable ]; then FLAGS="--latest"; else FLAGS="--prerelease --latest=false"; fi
+          if [ "$CHANNEL" = stable ]; then FLAGS=(--latest); else FLAGS=(--prerelease --latest=false); fi
           gh release create "$TAG" dist/*.exe dist/SHA256SUMS.txt --repo "$RELEASES_REPO" \
-            --title "$APP_NAME $V" --notes-file "$RUNNER_TEMP/notes.md" $FLAGS
+            --title "$APP_NAME $V" --notes-file "$RUNNER_TEMP/notes.md" "${FLAGS[@]}"
 
       - name: Site — latest.json and beta.json
         if: ${{ !inputs.dry-run }}
@@ -340,7 +340,7 @@ jobs:
           check() { curl -sf "https://yallapps.github.io/$SITE_PATH/$1?verify=$RANDOM" | jq -r .version; }
           files="beta.json"; [ "$CHANNEL" = stable ] && files="beta.json latest.json"
           for f in $files; do
-            for i in $(seq 1 30); do
+            for _ in $(seq 1 30); do
               got=$(check "$f" || true)
               [ "$got" = "$V" ] && { echo "OK $f = $V"; continue 2; }
               sleep 30

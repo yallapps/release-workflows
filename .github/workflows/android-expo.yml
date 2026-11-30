@@ -215,13 +215,16 @@ jobs:
           [ -n "$KS_B64" ] || { echo "::error::Secret ANDROID_KEYSTORE_BASE64 missing"; exit 1; }
           echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
           trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
+          # shellcheck disable=SC2012 # newest build-tools version: ls | sort -V is intended
           SIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner
           OUT=android/app/build/outputs/apk/release
           ls -1 "$OUT"
           DIST="$GITHUB_WORKSPACE/dist"
           mkdir -p "$DIST"
           while IFS=$'\t' read -r arch file fixed; do
-            src=$(ls "$OUT"/*-"$arch"-release*.apk | head -1)
+            matches=("$OUT"/*-"$arch"-release*.apk)
+            src="${matches[0]}"
+            [ -f "$src" ] || { echo "::error::no $arch APK in $OUT"; exit 1; }
             "$SIGNER" sign --ks "$RUNNER_TEMP/release.keystore" --ks-type PKCS12 --ks-key-alias "$KEY_ALIAS" \
               --ks-pass env:KS_PASS --key-pass env:KEY_PASS --out "$DIST/$file" "$src"
             CERT=$("$SIGNER" verify --print-certs "$DIST/$file" | awk '/certificate SHA-256 digest/ {print $NF; exit}')
@@ -232,7 +235,7 @@ jobs:
             # Fixed name for releases/latest/download/<name> permanent links.
             if [ -n "$fixed" ]; then cp "$DIST/$file" "$DIST/$fixed"; fi
           done < <(jq -r '.[] | [.arch, .file, .fixedFile] | @tsv' <<< "$ASSETS")
-          cd "$DIST" && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la
+          cd "$DIST" && sha256sum -- *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la
 
       - name: Release notes (CHANGELOG.md)
         env:
@@ -329,9 +332,9 @@ jobs:
             (cd dist && sha256sum -c SHA256SUMS.txt)
             exit 0
           fi
-          if [ "$CHANNEL" = beta ]; then FLAGS="--prerelease --latest=false"; else FLAGS="--latest"; fi
+          if [ "$CHANNEL" = beta ]; then FLAGS=(--prerelease --latest=false); else FLAGS=(--latest); fi
           gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt --repo "$RELEASES_REPO" \
-            --title "$APP_NAME $V" --notes-file "$RUNNER_TEMP/notes.md" $FLAGS
+            --title "$APP_NAME $V" --notes-file "$RUNNER_TEMP/notes.md" "${FLAGS[@]}"
 
       - name: Site — latest.json, beta.json and download links
         if: ${{ !inputs.dry-run }}
@@ -397,7 +400,7 @@ jobs:
           check() { curl -sf "https://yallapps.github.io/$SITE_PATH/$1?verify=$RANDOM" | jq -r .version; }
           files="beta.json"; [ "$CHANNEL" = stable ] && files="beta.json latest.json"
           for f in $files; do
-            for i in $(seq 1 30); do
+            for _ in $(seq 1 30); do
               got=$(check "$f" || true)
               [ "$got" = "$V" ] && { echo "OK $f = $V"; continue 2; }
               sleep 30

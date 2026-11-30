@@ -225,7 +225,7 @@ jobs:
           check() { curl -sf "https://yallapps.github.io/$SITE_PATH/$1?verify=$RANDOM" | jq -r .version; }
           files="beta.json"; [ "$CHANNEL" = stable ] && files="beta.json latest.json"
           for f in $files; do
-            for i in $(seq 1 30); do
+            for _ in $(seq 1 30); do
               got=$(check "$f" || true)
               [ "$got" = "$V" ] && { echo "OK $f = $V"; continue 2; }
               sleep 30
