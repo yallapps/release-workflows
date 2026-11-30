@@ -1,0 +1,349 @@
+# Reusable release workflow — Windows desktop apps in .NET, published as self-contained single-file EXEs
+# (PowerBat360).
+#
+# Replaces the manual chain (publish.ps1 on a developer PC → manual upload → hand-written beta.json):
+#   tag ↔ <Version> of the app project → dotnet test → dotnet publish per architecture from the registry →
+#   versioned + fixed-name EXEs → SHA256SUMS → GitHub release in the distribution repository → latest.json / beta.json
+#   on yallapps.github.io (with retry) → optional platform ingest (OIDC) → post-release verification.
+#
+# Authenticode code signing is not configured yet (docs/SECURITY.md): Windows SmartScreen warns on first launch.
+# dry-run: builds everything, uploads the files as a workflow artifact and prints the site changes — nothing published.
+name: Release (Windows, .NET)
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: Registry id of the application (registry/apps/<id>.json)
+        type: string
+        required: true
+      project:
+        description: Path of the application project, e.g. src/PowerBat360.App/PowerBat360.App.csproj
+        type: string
+        required: true
+      executable:
+        description: File name produced by dotnet publish, e.g. PowerBat360.exe
+        type: string
+        required: true
+      bot-client-id:
+        description: Client id of the yallapps-bot GitHub App (vars.YALLAPPS_BOT_CLIENT_ID); default the secret of the same name
+        type: string
+        default: ''
+      tag:
+        description: Tag to build; default the tag that triggered the run
+        type: string
+        default: ''
+      source-ref:
+        description: Commit or ref to build (dry runs of versions that were never tagged); default refs/tags/<tag>
+        type: string
+        default: ''
+      channel:
+        description: stable | beta | preview; default from the tag (vX.Y.Z → stable, -rcN → beta)
+        type: string
+        default: ''
+      test-command:
+        type: string
+        default: dotnet test --configuration Release
+      dotnet-version:
+        type: string
+        default: 10.0.x
+      dry-run:
+        type: boolean
+        default: false
+      platform-ref:
+        description: Ref of yallapps-platform providing the registry and CLI (keep equal to the workflow ref)
+        type: string
+        default: v1
+      platform-url:
+        description: Base URL of the platform API; empty = no ingest (until the API is deployed)
+        type: string
+        default: ''
+    secrets:
+      YALLAPPS_BOT_KEY:
+        required: true
+      YALLAPPS_BOT_CLIENT_ID:
+        required: false
+
+jobs:
+  release:
+    name: ${{ inputs.dry-run && 'Dry run' || 'Release' }} ${{ inputs.app }} ${{ inputs.tag || github.ref_name }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC token for the platform ingest
+    defaults:
+      run:
+        shell: bash
+    env:
+      APP: ${{ inputs.app }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+      DRY_RUN: ${{ inputs.dry-run }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - name: yallapps-bot token (read the platform)
+        id: platform-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ inputs.bot-client-id || secrets.YALLAPPS_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.YALLAPPS_BOT_KEY }}
+          owner: yallapps
+          repositories: yallapps-platform
+          permission-contents: read
+
+      - name: Checkout yallapps-platform (registry and CLI)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: yallapps/yallapps-platform
+          ref: ${{ inputs.platform-ref }}
+          token: ${{ steps.platform-token.outputs.token }}
+          path: .yallapps-platform
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Platform CLI
+        run: |
+          set -euo pipefail
+          # Mixed paths (D:/a/_temp/…) work for both Git Bash and Node.
+          T="$(cygpath -m "$RUNNER_TEMP")"
+          P="$T/platform"
+          mv .yallapps-platform "$P"
+          (cd "$P" && npm ci -w @yallapps/manifest --include-workspace-root=false --ignore-scripts --no-audit --no-fund)
+          echo "CLI=node $P/packages/manifest/src/cli.ts" >> "$GITHUB_ENV"
+          echo "REGISTRY=$P/registry/apps" >> "$GITHUB_ENV"
+          # The native jq.exe writes CRLF line endings: a stray \r would corrupt versions and file names. -b keeps LF.
+          printf 'jq() { command jq -b "$@"; }\n' > "$T/bash-env.sh"
+          echo "BASH_ENV=$T/bash-env.sh" >> "$GITHUB_ENV"
+
+      - name: Checkout ${{ inputs.app }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-ref || format('refs/tags/{0}', inputs.tag || github.ref_name) }}
+          persist-credentials: false
+
+      - name: Version and registry (tag = project <Version>, caller = registered repository)
+        id: v
+        env:
+          PROJECT: ${{ inputs.project }}
+          CHANNEL_INPUT: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          $CLI version "$TAG" --github-output > "$RUNNER_TEMP/version.json"
+          V=$(jq -r .version "$RUNNER_TEMP/version.json"); BASE=$(jq -r .base "$RUNNER_TEMP/version.json")
+          $CLI app-env --registry "$REGISTRY" --app "$APP" --platform windows --version "$V" --github-output > "$RUNNER_TEMP/app.json"
+          SOURCE=$(jq -r .source_repo "$RUNNER_TEMP/app.json")
+          if [ "${GITHUB_REPOSITORY,,}" != "${SOURCE,,}" ]; then
+            echo "::error::$GITHUB_REPOSITORY is not the registered source repository of $APP ($SOURCE)"; exit 1
+          fi
+          if [ "$(jq -r .status "$RUNNER_TEMP/app.json")" = archived ]; then echo "::error::$APP is archived"; exit 1; fi
+          PROJV=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$PROJECT" | head -1 | tr -d '\r')
+          if [ "$BASE" != "$PROJV" ]; then
+            echo "::error::Tag $TAG does not match <Version> of $PROJECT ($PROJV). Update the project, then tag again."; exit 1
+          fi
+          CHANNEL="${CHANNEL_INPUT:-$(jq -r .channel "$RUNNER_TEMP/version.json")}"
+          case "$CHANNEL" in stable|beta|preview) ;; *) echo "::error::Invalid channel $CHANNEL"; exit 1;; esac
+          if [ "$CHANNEL" = stable ] && [[ "$V" == *-rc* ]]; then echo "::error::A release candidate cannot be stable"; exit 1; fi
+          echo "release_channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+          RELEASES=$(jq -r .releases_repo "$RUNNER_TEMP/app.json")
+          echo "releases_repo_name=${RELEASES#yallapps/}" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/version.json" "$RUNNER_TEMP/app.json"
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+
+      - name: Tests
+        run: ${{ inputs.test-command }}
+
+      - name: Publish (self-contained single-file EXE per architecture from the registry)
+        env:
+          PROJECT: ${{ inputs.project }}
+          EXE: ${{ inputs.executable }}
+          V: ${{ steps.v.outputs.version }}
+          ASSETS: ${{ steps.v.outputs.assets }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          while IFS=$'\t' read -r arch file fixed; do
+            rid="win-$arch"
+            echo "== $rid"
+            dotnet publish "$PROJECT" --configuration Release --runtime "$rid" --output "out/$rid" -p:Version="$V"
+            cp "out/$rid/$EXE" "dist/$file"
+            # Fixed name for releases/latest/download/<name> permanent links.
+            if [ -n "$fixed" ]; then cp "dist/$file" "dist/$fixed"; fi
+          done < <(jq -r '.[] | [.arch, .file, .fixedFile] | @tsv' <<< "$ASSETS")
+          cd dist && sha256sum *.exe > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la
+
+      - name: Release notes (CHANGELOG.md)
+        env:
+          V: ${{ steps.v.outputs.version }}
+          ASSETS: ${{ steps.v.outputs.assets }}
+        run: |
+          set -euo pipefail
+          BASE="${V%%-rc*}"
+          SECTION=""
+          if [ -f CHANGELOG.md ]; then
+            SECTION=$(awk -v v="$BASE" '/^## / { if (f) exit; h = $0; sub(/^## \[?/, "", h); split(h, a, /[] ]/); f = (a[1] == v); next } f' CHANGELOG.md | tr -d '\r')
+          fi
+          if [ -z "$(tr -d '[:space:]' <<< "$SECTION")" ]; then
+            msg="CHANGELOG.md has no '## $BASE' section: the release would have no notes"
+            if [ "$DRY_RUN" = true ]; then echo "::warning::$msg"; else echo "::error::$msg"; exit 1; fi
+          fi
+          printf '%s\n' "$SECTION" > "$RUNNER_TEMP/changelog-section.md"
+          file() { jq -r --arg a "$1" '.[] | select(.arch == $a) | .file' <<< "$ASSETS"; }
+          {
+            echo "### Which file should I download?"
+            echo
+            echo "| PC | File |"
+            echo "|---|---|"
+            echo "| Most PCs (Intel or AMD) | **\`$(file x64)\`** |"
+            echo "| ARM PCs (Snapdragon X, some Surface) | \`$(file arm64)\` |"
+            echo
+            echo "No installation needed: run the \`.exe\` (.NET included). Not signed yet: on the SmartScreen warning, click **More info**, then **Run anyway**. Checksums: \`SHA256SUMS.txt\`."
+            echo
+            echo "### What's new"
+            echo
+            cat "$RUNNER_TEMP/changelog-section.md"
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      # ---- dry run -------------------------------------------------------------------------------------------
+      - name: Dry run — keep the files
+        if: inputs.dry-run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.app }}-${{ steps.v.outputs.version }}-dry-run
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Dry run — site changes that would be published
+        if: inputs.dry-run
+        env:
+          V: ${{ steps.v.outputs.version }}
+          CHANNEL: ${{ steps.v.outputs.release_channel }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/yallapps/yallapps.github.io.git "$RUNNER_TEMP/site"
+          $CLI site-update --registry "$REGISTRY" --app "$APP" --tag "$TAG" --channel "$CHANNEL" --sums dist/SHA256SUMS.txt \
+            --notes-file "$RUNNER_TEMP/changelog-section.md" --site "$RUNNER_TEMP/site" > "$RUNNER_TEMP/manifest.json"
+          cd "$RUNNER_TEMP/site"
+          echo "Files that would change:"; git status --short
+          git --no-pager diff --stat
+          git --no-pager diff -- "$(jq -r .app "$RUNNER_TEMP/manifest.json")" | head -120
+          {
+            echo "## Dry run: $APP $V ($CHANNEL)"
+            echo
+            echo "Nothing was published. Files are in the workflow artifact."
+            echo
+            echo '```'; cat "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"; echo '```'
+            echo
+            echo "Site files that a real release would change:"
+            echo; echo '```'; git status --short; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- real release --------------------------------------------------------------------------------------
+      - name: yallapps-bot token (publish)
+        if: ${{ !inputs.dry-run }}
+        id: bot
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ inputs.bot-client-id || secrets.YALLAPPS_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.YALLAPPS_BOT_KEY }}
+          owner: yallapps
+          repositories: |
+            ${{ steps.v.outputs.releases_repo_name }}
+            yallapps.github.io
+          permission-contents: write
+
+      - name: GitHub release in the distribution repository
+        if: ${{ !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          RELEASES_REPO: ${{ steps.v.outputs.releases_repo }}
+          APP_NAME: ${{ steps.v.outputs.name }}
+          V: ${{ steps.v.outputs.version }}
+          CHANNEL: ${{ steps.v.outputs.release_channel }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$RELEASES_REPO" > /dev/null 2>&1; then
+            # Re-run after a later step failed: continue with the published files (rebuilt EXEs may differ).
+            echo "::warning::$TAG already exists in $RELEASES_REPO: continuing with the published files"
+            rm -rf dist && mkdir dist
+            gh release download "$TAG" --repo "$RELEASES_REPO" --dir dist
+            (cd dist && sha256sum -c SHA256SUMS.txt)
+            exit 0
+          fi
+          if [ "$CHANNEL" = stable ]; then FLAGS="--latest"; else FLAGS="--prerelease --latest=false"; fi
+          gh release create "$TAG" dist/*.exe dist/SHA256SUMS.txt --repo "$RELEASES_REPO" \
+            --title "$APP_NAME $V" --notes-file "$RUNNER_TEMP/notes.md" $FLAGS
+
+      - name: Site — latest.json and beta.json
+        if: ${{ !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_NAME: ${{ steps.v.outputs.name }}
+          SITE_PATH: ${{ steps.v.outputs.site_path }}
+          V: ${{ steps.v.outputs.version }}
+          CHANNEL: ${{ steps.v.outputs.release_channel }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/yallapps/yallapps.github.io.git" "$RUNNER_TEMP/site"
+          $CLI site-update --registry "$REGISTRY" --app "$APP" --tag "$TAG" --channel "$CHANNEL" --sums dist/SHA256SUMS.txt \
+            --notes-file "$RUNNER_TEMP/changelog-section.md" --site "$RUNNER_TEMP/site"
+          cd "$RUNNER_TEMP/site"
+          git config user.name "yallapps-bot[bot]"
+          git config user.email "362347226+yallapps-bot[bot]@users.noreply.github.com"
+          git add "$SITE_PATH"
+          git commit -m "$APP_NAME $V ($CHANNEL)" || { echo "Nothing to publish"; exit 0; }
+          for attempt in 1 2 3 4 5; do
+            git push && exit 0
+            echo "::warning::push rejected (attempt $attempt), rebasing"
+            sleep $((attempt * 5 + RANDOM % 10))
+            git pull --rebase --depth 1 origin HEAD
+          done
+          echo "::error::Could not update yallapps.github.io: the GitHub release exists, the site manifest is stale"; exit 1
+
+      - name: Platform ingest (GitHub OIDC)
+        if: ${{ !inputs.dry-run && inputs.platform-url != '' }}
+        env:
+          PLATFORM_URL: ${{ inputs.platform-url }}
+          CHANNEL: ${{ steps.v.outputs.release_channel }}
+          ASSETS: ${{ steps.v.outputs.assets }}
+        run: |
+          set -euo pipefail
+          OIDC=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=yallapps-platform" | jq -r .value)
+          echo "::add-mask::$OIDC"
+          ARTIFACTS=$(jq -c '[.[] | {platform: "windows", key, fileName: .file}]' <<< "$ASSETS" \
+            | node -e '
+              const fs = require("fs"); const a = JSON.parse(fs.readFileSync(0, "utf8"));
+              const sums = Object.fromEntries(fs.readFileSync("dist/SHA256SUMS.txt", "utf8").trim().split("\n").map((l) => l.trim().split(/\s+\*?/).reverse()));
+              console.log(JSON.stringify(a.map((x) => ({ ...x, sizeBytes: fs.statSync("dist/" + x.fileName).size, sha256: sums[x.fileName] }))));')
+          jq -n --arg app "$APP" --arg tag "$TAG" --arg ch "$CHANNEL" --arg sha "$GITHUB_SHA" --rawfile notes "$RUNNER_TEMP/changelog-section.md" --argjson artifacts "$ARTIFACTS" \
+            '{appId: $app, tag: $tag, channel: $ch, commitSha: $sha, notes: $notes, artifacts: $artifacts}' > "$RUNNER_TEMP/ingest.json"
+          curl -sS --fail-with-body -X POST "$PLATFORM_URL/api/v1/ingest/releases" \
+            -H "Authorization: Bearer $OIDC" -H 'Content-Type: application/json' --data-binary @"$RUNNER_TEMP/ingest.json"
+
+      - name: Post-release verification
+        if: ${{ !inputs.dry-run }}
+        env:
+          SITE_PATH: ${{ steps.v.outputs.site_path }}
+          V: ${{ steps.v.outputs.version }}
+          CHANNEL: ${{ steps.v.outputs.release_channel }}
+        run: |
+          set -euo pipefail
+          check() { curl -sf "https://yallapps.github.io/$SITE_PATH/$1?verify=$RANDOM" | jq -r .version; }
+          files="beta.json"; [ "$CHANNEL" = stable ] && files="beta.json latest.json"
+          for f in $files; do
+            for i in $(seq 1 30); do
+              got=$(check "$f" || true)
+              [ "$got" = "$V" ] && { echo "OK $f = $V"; continue 2; }
+              sleep 30
+            done
+            echo "::error::https://yallapps.github.io/$SITE_PATH/$f still announces '$got' instead of $V after 15 min"; exit 1
+          done

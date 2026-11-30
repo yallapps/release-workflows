@@ -1,0 +1,406 @@
+# Reusable release workflow — Android apps built with Expo (Athkar 360, NexNum, ImpostUp, Chess360).
+#
+# Same chain as the release.yml the apps used to copy, with every app-specific value read from the registry:
+#   tag ↔ app.json version → checks → expo prebuild → per-ABI + universal APKs → signing with the release key and
+#   certificate check against the registry → SHA256SUMS → GitHub release in the distribution repository →
+#   latest.json / beta.json / download pages on yallapps.github.io (with retry) → optional platform ingest (OIDC) →
+#   post-release verification.
+#
+# Caller (in the app repository, ~15 lines): see README.md.
+# dry-run: builds and signs everything, then uploads the files as a workflow artifact and prints the site changes
+# it would make — no release, no push.
+name: Release (Android, Expo)
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: Registry id of the application (registry/apps/<id>.json)
+        type: string
+        required: true
+      bot-client-id:
+        description: Client id of the yallapps-bot GitHub App (pass vars.YALLAPPS_BOT_CLIENT_ID)
+        type: string
+        required: true
+      tag:
+        description: Tag to build; default the tag that triggered the run
+        type: string
+        default: ''
+      working-directory:
+        description: Folder of the Expo app inside the repository (e.g. "mobile")
+        type: string
+        default: '.'
+      check-command:
+        description: Checks run before building
+        type: string
+        default: npm run check
+      dry-run:
+        type: boolean
+        default: false
+      platform-ref:
+        description: Ref of yallapps-platform providing the registry and CLI (keep equal to the workflow ref)
+        type: string
+        default: v1
+      stats-endpoint:
+        description: GoatCounter /count URL; the download pages then count downloads (no cookie, no IP; DNT/GPC respected)
+        type: string
+        default: ''
+      platform-url:
+        description: Base URL of the platform API; empty = no ingest (until the API is deployed)
+        type: string
+        default: ''
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: true
+      ANDROID_KEYSTORE_PASSWORD:
+        required: true
+      ANDROID_KEY_PASSWORD:
+        required: true
+      ANDROID_KEY_ALIAS:
+        required: true
+      YALLAPPS_BOT_KEY:
+        required: true
+
+jobs:
+  release:
+    name: ${{ inputs.dry-run && 'Dry run' || 'Release' }} ${{ inputs.app }} ${{ inputs.tag || github.ref_name }}
+    runs-on: ubuntu-latest
+    # First build without Gradle cache: ~31 min (native C++ modules for two architectures).
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC token for the platform ingest
+    env:
+      APP: ${{ inputs.app }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+      WD: ${{ inputs.working-directory }}
+      DRY_RUN: ${{ inputs.dry-run }}
+    steps:
+      - name: yallapps-bot token (read the platform)
+        id: platform-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ inputs.bot-client-id }}
+          private-key: ${{ secrets.YALLAPPS_BOT_KEY }}
+          owner: yallapps
+          repositories: yallapps-platform
+          permission-contents: read
+
+      - name: Checkout yallapps-platform (registry and CLI)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: yallapps/yallapps-platform
+          ref: ${{ inputs.platform-ref }}
+          token: ${{ steps.platform-token.outputs.token }}
+          path: .yallapps-platform
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Platform CLI
+        run: |
+          set -euo pipefail
+          # Moved out of the workspace so that the app's lint/tests never see it.
+          mv .yallapps-platform "$RUNNER_TEMP/platform"
+          cd "$RUNNER_TEMP/platform"
+          npm ci -w @yallapps/manifest --include-workspace-root=false --ignore-scripts --no-audit --no-fund
+          echo "CLI=node $RUNNER_TEMP/platform/packages/manifest/src/cli.ts" >> "$GITHUB_ENV"
+          echo "REGISTRY=$RUNNER_TEMP/platform/registry/apps" >> "$GITHUB_ENV"
+
+      - name: Checkout ${{ inputs.app }} at ${{ inputs.tag || github.ref_name }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Version and registry (tag = app.json, caller = registered repository)
+        id: v
+        run: |
+          set -euo pipefail
+          $CLI version "$TAG" --github-output
+          V=$(grep '^version=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)
+          BASE=$(grep '^base=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)
+          $CLI app-env --registry "$REGISTRY" --app "$APP" --platform android --version "$V" --github-output > "$RUNNER_TEMP/app.json"
+          SOURCE=$(jq -r .source_repo "$RUNNER_TEMP/app.json")
+          if [ "${GITHUB_REPOSITORY,,}" != "${SOURCE,,}" ]; then
+            echo "::error::$GITHUB_REPOSITORY is not the registered source repository of $APP ($SOURCE)"; exit 1
+          fi
+          if [ "$(jq -r .status "$RUNNER_TEMP/app.json")" = archived ]; then echo "::error::$APP is archived"; exit 1; fi
+          if [ -z "$(jq -r .signing_cert_sha256 "$RUNNER_TEMP/app.json")" ]; then
+            echo "::error::No release certificate registered for $APP: set platforms.android.signingCertSha256 in yallapps-platform/registry/apps/$APP.json"; exit 1
+          fi
+          APPV=$(node -p "require('./$WD/app.json').expo.version")
+          if [ "$BASE" != "$APPV" ]; then
+            echo "::error::Tag $TAG does not match $WD/app.json ($APPV). Update app.json, then tag again."; exit 1
+          fi
+          RELEASES=$(jq -r .releases_repo "$RUNNER_TEMP/app.json")
+          echo "releases_repo_name=${RELEASES#yallapps/}" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/app.json"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ${{ inputs.working-directory }}/.nvmrc
+          cache: npm
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+      - name: Dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: npm ci
+
+      - name: Checks
+        working-directory: ${{ inputs.working-directory }}
+        run: ${{ inputs.check-command }}
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Native project (expo prebuild, ABI splits from the registry)
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          VERSION_CODE: ${{ steps.v.outputs.code }}
+          ASSETS: ${{ steps.v.outputs.assets }}
+        run: |
+          set -euo pipefail
+          node -e "const f='app.json',j=require('./'+f);j.expo.android.versionCode=+process.env.VERSION_CODE;require('fs').writeFileSync(f,JSON.stringify(j,null,2))"
+          npx expo prebuild --platform android --no-install
+          INCLUDE=$(jq -r '[.[] | select(.arch != "universal") | "\"\(.arch)\""] | join(", ")' <<< "$ASSETS")
+          UNIVERSAL=$(jq -r 'any(.[]; .arch == "universal")' <<< "$ASSETS")
+          cat >> android/app/build.gradle <<EOF
+
+          android {
+              splits {
+                  abi {
+                      enable true
+                      reset()
+                      include $INCLUDE
+                      universalApk $UNIVERSAL
+                  }
+              }
+              // Prebuilt dependencies also bring x86/x86_64 (~36 MB in the universal APK): emulators only.
+              packaging {
+                  jniLibs {
+                      excludes.add("lib/x86/**")
+                      excludes.add("lib/x86_64/**")
+                  }
+              }
+          }
+          EOF
+          tail -22 android/app/build.gradle
+
+      - name: Build (assembleRelease)
+        working-directory: ${{ inputs.working-directory }}/android
+        env:
+          ASSETS: ${{ steps.v.outputs.assets }}
+        run: |
+          ARCHS=$(jq -r '[.[] | select(.arch != "universal") | .arch] | join(",")' <<< "$ASSETS")
+          ./gradlew assembleRelease -PreactNativeArchitectures="$ARCHS" --console=plain
+
+      - name: Sign and check the certificate
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          EXPECTED_CERT_SHA256: ${{ steps.v.outputs.signing_cert_sha256 }}
+          ASSETS: ${{ steps.v.outputs.assets }}
+        run: |
+          set -euo pipefail
+          [ -n "$KS_B64" ] || { echo "::error::Secret ANDROID_KEYSTORE_BASE64 missing"; exit 1; }
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
+          SIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner
+          OUT=android/app/build/outputs/apk/release
+          ls -1 "$OUT"
+          DIST="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST"
+          while IFS=$'\t' read -r arch file fixed; do
+            src=$(ls "$OUT"/*-"$arch"-release*.apk | head -1)
+            "$SIGNER" sign --ks "$RUNNER_TEMP/release.keystore" --ks-type PKCS12 --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KS_PASS --key-pass env:KEY_PASS --out "$DIST/$file" "$src"
+            CERT=$("$SIGNER" verify --print-certs "$DIST/$file" | awk '/certificate SHA-256 digest/ {print $NF; exit}')
+            if [ "$CERT" != "$EXPECTED_CERT_SHA256" ]; then
+              echo "::error::$file is not signed with the registered release certificate ($CERT)"; exit 1
+            fi
+            echo "OK $file ($arch)"
+            # Fixed name for releases/latest/download/<name> permanent links.
+            if [ -n "$fixed" ]; then cp "$DIST/$file" "$DIST/$fixed"; fi
+          done < <(jq -r '.[] | [.arch, .file, .fixedFile] | @tsv' <<< "$ASSETS")
+          cd "$DIST" && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la
+
+      - name: Release notes (CHANGELOG.md)
+        env:
+          V: ${{ steps.v.outputs.version }}
+          ASSETS: ${{ steps.v.outputs.assets }}
+        run: |
+          set -euo pipefail
+          BASE="${V%%-rc*}"
+          file() { jq -r --arg a "$1" '.[] | select(.arch == $a) | .file' <<< "$ASSETS"; }
+          fixed() { jq -r --arg a "$1" '.[] | select(.arch == $a) | .fixedFile' <<< "$ASSETS"; }
+          {
+            echo "### Which file should I download?"
+            echo
+            echo "| Device | File |"
+            echo "|---|---|"
+            echo "| Most phones and tablets (64-bit) | **\`$(file arm64-v8a)\`** |"
+            echo "| Older devices (32-bit) | \`$(file armeabi-v7a)\` |"
+            echo "| Not sure | \`$(fixed universal)\` (universal, larger) |"
+            echo
+            echo "Already installed? The app updates itself. Checksums: \`SHA256SUMS.txt\`."
+            echo
+            echo "### What's new"
+            echo
+            awk -v v="$BASE" '/^## / { if (f) exit; h = $0; sub(/^## \[?/, "", h); split(h, a, /[] ]/); f = (a[1] == v); next } f' "$WD/CHANGELOG.md"
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      # ---- dry run: keep the files and show what would change on the site -----------------------------------
+      - name: Dry run — keep the signed files
+        if: inputs.dry-run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.app }}-${{ steps.v.outputs.version }}-dry-run
+          path: |
+            dist/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Dry run — site changes that would be published
+        if: inputs.dry-run
+        env:
+          V: ${{ steps.v.outputs.version }}
+          STATS_ENDPOINT: ${{ inputs.stats-endpoint }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/yallapps/yallapps.github.io.git "$RUNNER_TEMP/site"
+          $CLI site-update --registry "$REGISTRY" --app "$APP" --tag "$TAG" --sums dist/SHA256SUMS.txt \
+            --changelog "$WD/CHANGELOG.md" --site "$RUNNER_TEMP/site" ${STATS_ENDPOINT:+--stats-endpoint "$STATS_ENDPOINT"} > "$RUNNER_TEMP/manifest.json"
+          cd "$RUNNER_TEMP/site"
+          echo "Files that would change:"; git status --short
+          git --no-pager diff --stat
+          git --no-pager diff -- "$(jq -r .app "$RUNNER_TEMP/manifest.json")" | head -200
+          {
+            echo "## Dry run: $APP $V"
+            echo
+            echo "Nothing was published. Signed files are in the workflow artifact."
+            echo
+            echo '```'; cat "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"; echo '```'
+            echo
+            echo "Site files that a real release would change:"
+            echo; echo '```'; git status --short; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- real release --------------------------------------------------------------------------------------
+      - name: yallapps-bot token (publish)
+        if: ${{ !inputs.dry-run }}
+        id: bot
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ inputs.bot-client-id }}
+          private-key: ${{ secrets.YALLAPPS_BOT_KEY }}
+          owner: yallapps
+          repositories: |
+            ${{ steps.v.outputs.releases_repo_name }}
+            yallapps.github.io
+          permission-contents: write
+
+      - name: GitHub release in the distribution repository
+        if: ${{ !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          RELEASES_REPO: ${{ steps.v.outputs.releases_repo }}
+          APP_NAME: ${{ steps.v.outputs.name }}
+          V: ${{ steps.v.outputs.version }}
+          CHANNEL: ${{ steps.v.outputs.channel }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$RELEASES_REPO" > /dev/null 2>&1; then
+            # Re-run after a later step failed: the published files are the truth. Continue with them (the rebuilt
+            # APKs would have other checksums), so that the site and the platform describe what users download.
+            echo "::warning::$TAG already exists in $RELEASES_REPO: continuing with the published files"
+            rm -rf dist && mkdir dist
+            gh release download "$TAG" --repo "$RELEASES_REPO" --dir dist
+            (cd dist && sha256sum -c SHA256SUMS.txt)
+            exit 0
+          fi
+          if [ "$CHANNEL" = beta ]; then FLAGS="--prerelease --latest=false"; else FLAGS="--latest"; fi
+          gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt --repo "$RELEASES_REPO" \
+            --title "$APP_NAME $V" --notes-file "$RUNNER_TEMP/notes.md" $FLAGS
+
+      - name: Site — latest.json, beta.json and download links
+        if: ${{ !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_NAME: ${{ steps.v.outputs.name }}
+          SITE_PATH: ${{ steps.v.outputs.site_path }}
+          V: ${{ steps.v.outputs.version }}
+          CHANNEL: ${{ steps.v.outputs.channel }}
+          STATS_ENDPOINT: ${{ inputs.stats-endpoint }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/yallapps/yallapps.github.io.git" "$RUNNER_TEMP/site"
+          update() {
+            $CLI site-update --registry "$REGISTRY" --app "$APP" --tag "$TAG" --sums dist/SHA256SUMS.txt \
+              --changelog "$WD/CHANGELOG.md" --site "$RUNNER_TEMP/site" ${STATS_ENDPOINT:+--stats-endpoint "$STATS_ENDPOINT"}
+          }
+          update
+          cd "$RUNNER_TEMP/site"
+          git config user.name "yallapps-bot[bot]"
+          git config user.email "362347226+yallapps-bot[bot]@users.noreply.github.com"
+          git add "$SITE_PATH"
+          git commit -m "$APP_NAME $V ($CHANNEL)" || { echo "Nothing to publish"; exit 0; }
+          # Several apps publish to the same repository: rebase and retry instead of failing (ADR-011).
+          for attempt in 1 2 3 4 5; do
+            git push && exit 0
+            echo "::warning::push rejected (attempt $attempt), rebasing"
+            sleep $((attempt * 5 + RANDOM % 10))
+            git pull --rebase --depth 1 origin HEAD
+          done
+          echo "::error::Could not update yallapps.github.io: the GitHub release exists, the site manifest is stale"; exit 1
+
+      - name: Platform ingest (GitHub OIDC)
+        if: ${{ !inputs.dry-run && inputs.platform-url != '' }}
+        env:
+          PLATFORM_URL: ${{ inputs.platform-url }}
+          V: ${{ steps.v.outputs.version }}
+          CERT: ${{ steps.v.outputs.signing_cert_sha256 }}
+          ASSETS: ${{ steps.v.outputs.assets }}
+        run: |
+          set -euo pipefail
+          OIDC=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=yallapps-platform" | jq -r .value)
+          echo "::add-mask::$OIDC"
+          ARTIFACTS=$(jq -c --arg cert "$CERT" '[.[] | {platform: "android", key, fileName: .file, signingCertSha256: $cert}]' <<< "$ASSETS" \
+            | node -e '
+              const fs = require("fs"); const a = JSON.parse(fs.readFileSync(0, "utf8"));
+              const sums = Object.fromEntries(fs.readFileSync("dist/SHA256SUMS.txt", "utf8").trim().split("\n").map((l) => l.trim().split(/\s+\*?/).reverse()));
+              console.log(JSON.stringify(a.map((x) => ({ ...x, sizeBytes: fs.statSync("dist/" + x.fileName).size, sha256: sums[x.fileName] }))));')
+          jq -n --arg app "$APP" --arg tag "$TAG" --arg sha "$GITHUB_SHA" --rawfile notes "$RUNNER_TEMP/notes.md" --argjson artifacts "$ARTIFACTS" \
+            '{appId: $app, tag: $tag, commitSha: $sha, notes: $notes, artifacts: $artifacts}' > "$RUNNER_TEMP/ingest.json"
+          curl -sS --fail-with-body -X POST "$PLATFORM_URL/api/v1/ingest/releases" \
+            -H "Authorization: Bearer $OIDC" -H 'Content-Type: application/json' --data-binary @"$RUNNER_TEMP/ingest.json"
+
+      - name: Post-release verification (what installed apps will read)
+        if: ${{ !inputs.dry-run }}
+        env:
+          SITE_PATH: ${{ steps.v.outputs.site_path }}
+          V: ${{ steps.v.outputs.version }}
+          CHANNEL: ${{ steps.v.outputs.channel }}
+        run: |
+          set -euo pipefail
+          check() { curl -sf "https://yallapps.github.io/$SITE_PATH/$1?verify=$RANDOM" | jq -r .version; }
+          files="beta.json"; [ "$CHANNEL" = stable ] && files="beta.json latest.json"
+          for f in $files; do
+            for i in $(seq 1 30); do
+              got=$(check "$f" || true)
+              [ "$got" = "$V" ] && { echo "OK $f = $V"; continue 2; }
+              sleep 30
+            done
+            echo "::error::https://yallapps.github.io/$SITE_PATH/$f still announces '$got' instead of $V after 15 min"; exit 1
+          done

@@ -1,0 +1,234 @@
+# Reusable workflow — apps that build and sign their own releases (Tauri: DevCorePilot).
+#
+# The app keeps its build and its signed updater (minisign); this workflow runs when a maintainer publishes the
+# release (`on: release: types: [published]`) and does the rest, which used to be manual:
+#   files of the release checked against SHA256SUMS.txt → <app>/latest.json (stable) or beta.json on
+#   yallapps.github.io (with retry) → optional platform ingest (OIDC, with the update signatures) →
+#   post-release verification.
+# dry-run: prints the site changes for an already published release — nothing written.
+name: Record a published release (Tauri)
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: Registry id of the application (registry/apps/<id>.json)
+        type: string
+        required: true
+      bot-client-id:
+        description: Client id of the yallapps-bot GitHub App (pass vars.YALLAPPS_BOT_CLIENT_ID)
+        type: string
+        required: true
+      tag:
+        description: Release tag; default the published release (or the triggering tag)
+        type: string
+        default: ''
+      dry-run:
+        type: boolean
+        default: false
+      platform-ref:
+        description: Ref of yallapps-platform providing the registry and CLI
+        type: string
+        default: v1
+      platform-url:
+        description: Base URL of the platform API; empty = no ingest (until the API is deployed)
+        type: string
+        default: ''
+    secrets:
+      YALLAPPS_BOT_KEY:
+        required: true
+
+jobs:
+  record:
+    name: ${{ inputs.dry-run && 'Dry run' || 'Record' }} ${{ inputs.app }} ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC token for the platform ingest
+    env:
+      APP: ${{ inputs.app }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+    steps:
+      - name: yallapps-bot token (read the platform)
+        id: platform-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ inputs.bot-client-id }}
+          private-key: ${{ secrets.YALLAPPS_BOT_KEY }}
+          owner: yallapps
+          repositories: yallapps-platform
+          permission-contents: read
+
+      - name: Checkout yallapps-platform (registry and CLI)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: yallapps/yallapps-platform
+          ref: ${{ inputs.platform-ref }}
+          token: ${{ steps.platform-token.outputs.token }}
+          path: .yallapps-platform
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Platform CLI
+        run: |
+          set -euo pipefail
+          mv .yallapps-platform "$RUNNER_TEMP/platform"
+          (cd "$RUNNER_TEMP/platform" && npm ci -w @yallapps/manifest --include-workspace-root=false --ignore-scripts --no-audit --no-fund)
+          echo "CLI=node $RUNNER_TEMP/platform/packages/manifest/src/cli.ts" >> "$GITHUB_ENV"
+          echo "REGISTRY=$RUNNER_TEMP/platform/registry/apps" >> "$GITHUB_ENV"
+
+      - name: Checkout ${{ inputs.app }} at the release tag (CHANGELOG.md)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+          persist-credentials: false
+
+      - name: Release, version and registry
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          $CLI version "$TAG" --github-output > "$RUNNER_TEMP/version.json"
+          V=$(jq -r .version "$RUNNER_TEMP/version.json")
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,publishedAt,assets > "$RUNNER_TEMP/release.json"
+          if [ "$(jq -r .isDraft "$RUNNER_TEMP/release.json")" = true ]; then
+            echo "::error::$TAG is still a draft: publish it first (installed apps only see published releases)"; exit 1
+          fi
+          CHANNEL=$(jq -r .channel "$RUNNER_TEMP/version.json")
+          [ "$(jq -r .isPrerelease "$RUNNER_TEMP/release.json")" = true ] && CHANNEL=beta
+          echo "release_channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "published=$(jq -r .publishedAt "$RUNNER_TEMP/release.json")" >> "$GITHUB_OUTPUT"
+          # Every registered platform, its files for this version, and the ones attached to the release.
+          echo '[]' > "$RUNNER_TEMP/assets.json"
+          for p in android windows macos linux; do
+            if $CLI app-env --registry "$REGISTRY" --app "$APP" --platform "$p" --version "$V" > "$RUNNER_TEMP/env-$p.json" 2>/dev/null; then
+              jq --arg p "$p" --slurpfile rel "$RUNNER_TEMP/release.json" \
+                '. + ((input.assets | fromjson) | map(. + {platform: $p}) | map(select(.file as $f | $rel[0].assets | any(.name == $f))))' \
+                "$RUNNER_TEMP/assets.json" "$RUNNER_TEMP/env-$p.json" > "$RUNNER_TEMP/assets.tmp" && mv "$RUNNER_TEMP/assets.tmp" "$RUNNER_TEMP/assets.json"
+              cp "$RUNNER_TEMP/env-$p.json" "$RUNNER_TEMP/app.json"
+            fi
+          done
+          SOURCE=$(jq -r .source_repo "$RUNNER_TEMP/app.json")
+          if [ "${GITHUB_REPOSITORY,,}" != "${SOURCE,,}" ]; then
+            echo "::error::$GITHUB_REPOSITORY is not the registered source repository of $APP ($SOURCE)"; exit 1
+          fi
+          for k in name site_path releases_repo; do echo "$k=$(jq -r .$k "$RUNNER_TEMP/app.json")" >> "$GITHUB_OUTPUT"; done
+          echo "Files of the release known to the registry:"; jq -r '.[] | "  \(.platform)/\(.key): \(.file)"' "$RUNNER_TEMP/assets.json"
+          [ "$(jq length "$RUNNER_TEMP/assets.json")" -gt 0 ] || { echo "::error::no registered file is attached to $TAG"; exit 1; }
+
+      - name: Download and verify the published files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          args=(--pattern SHA256SUMS.txt)
+          while read -r f; do args+=(--pattern "$f" --pattern "$f.sig"); done < <(jq -r '.[].file' "$RUNNER_TEMP/assets.json")
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist "${args[@]}"
+          cd dist && tr -d '\r' < SHA256SUMS.txt > SHA256SUMS.lf && mv SHA256SUMS.lf SHA256SUMS.txt
+          while read -r f; do
+            grep -E "[ *]${f//./\\.}\$" SHA256SUMS.txt | sha256sum -c - || { echo "::error::$f does not match SHA256SUMS.txt"; exit 1; }
+          done < <(jq -r '.[].file' "$RUNNER_TEMP/assets.json")
+          ls -la
+
+      - name: Site changes (dry run)
+        if: inputs.dry-run
+        env:
+          CHANNEL: ${{ steps.v.outputs.release_channel }}
+          PUBLISHED: ${{ steps.v.outputs.published }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/yallapps/yallapps.github.io.git "$RUNNER_TEMP/site"
+          $CLI site-update --registry "$REGISTRY" --app "$APP" --tag "$TAG" --channel "$CHANNEL" --published "$PUBLISHED" \
+            --sums dist/SHA256SUMS.txt --changelog CHANGELOG.md --site "$RUNNER_TEMP/site" > /dev/null
+          cd "$RUNNER_TEMP/site"
+          echo "Files that would change:"; git status --short
+          git --no-pager diff --stat
+          git --no-pager diff | head -120
+          { echo "## Dry run: $APP $TAG ($CHANNEL)"; echo; echo '```'; git status --short; git --no-pager diff --stat; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: yallapps-bot token (site)
+        if: ${{ !inputs.dry-run }}
+        id: bot
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ inputs.bot-client-id }}
+          private-key: ${{ secrets.YALLAPPS_BOT_KEY }}
+          owner: yallapps
+          repositories: yallapps.github.io
+          permission-contents: write
+
+      - name: Site — latest.json / beta.json
+        if: ${{ !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          APP_NAME: ${{ steps.v.outputs.name }}
+          SITE_PATH: ${{ steps.v.outputs.site_path }}
+          CHANNEL: ${{ steps.v.outputs.release_channel }}
+          PUBLISHED: ${{ steps.v.outputs.published }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/yallapps/yallapps.github.io.git" "$RUNNER_TEMP/site"
+          $CLI site-update --registry "$REGISTRY" --app "$APP" --tag "$TAG" --channel "$CHANNEL" --published "$PUBLISHED" \
+            --sums dist/SHA256SUMS.txt --changelog CHANGELOG.md --site "$RUNNER_TEMP/site"
+          cd "$RUNNER_TEMP/site"
+          git config user.name "yallapps-bot[bot]"
+          git config user.email "362347226+yallapps-bot[bot]@users.noreply.github.com"
+          git add "$SITE_PATH"
+          git commit -m "$APP_NAME ${TAG#v} ($CHANNEL)" || { echo "Nothing to publish"; exit 0; }
+          for attempt in 1 2 3 4 5; do
+            git push && exit 0
+            echo "::warning::push rejected (attempt $attempt), rebasing"
+            sleep $((attempt * 5 + RANDOM % 10))
+            git pull --rebase --depth 1 origin HEAD
+          done
+          echo "::error::Could not update yallapps.github.io"; exit 1
+
+      - name: Platform ingest (GitHub OIDC)
+        if: ${{ !inputs.dry-run && inputs.platform-url != '' }}
+        env:
+          PLATFORM_URL: ${{ inputs.platform-url }}
+          CHANNEL: ${{ steps.v.outputs.release_channel }}
+          PUBLISHED: ${{ steps.v.outputs.published }}
+        run: |
+          set -euo pipefail
+          OIDC=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=yallapps-platform" | jq -r .value)
+          echo "::add-mask::$OIDC"
+          ARTIFACTS=$(node -e '
+            const fs = require("fs"); const a = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const sums = Object.fromEntries(fs.readFileSync("dist/SHA256SUMS.txt", "utf8").trim().split("\n").map((l) => l.trim().split(/\s+\*?/).reverse()));
+            console.log(JSON.stringify(a.map((x) => {
+              const sig = "dist/" + x.file + ".sig";
+              return { platform: x.platform, key: x.key, fileName: x.file, sizeBytes: fs.statSync("dist/" + x.file).size, sha256: sums[x.file],
+                       ...(fs.existsSync(sig) ? { updateSignature: fs.readFileSync(sig, "utf8").trim() } : {}) };
+            })));' "$RUNNER_TEMP/assets.json")
+          NOTES=$(awk -v v="${TAG#v}" 'BEGIN { sub(/-rc.*/, "", v) } /^## / { if (f) exit; h = $0; sub(/^## \[?/, "", h); split(h, a, /[] ]/); f = (a[1] == v); next } f' CHANGELOG.md)
+          jq -n --arg app "$APP" --arg tag "$TAG" --arg ch "$CHANNEL" --arg sha "$GITHUB_SHA" --arg pub "$PUBLISHED" --arg notes "$NOTES" --argjson artifacts "$ARTIFACTS" \
+            '{appId: $app, tag: $tag, channel: $ch, commitSha: $sha, publishedAt: $pub, notes: $notes, artifacts: $artifacts}' > "$RUNNER_TEMP/ingest.json"
+          curl -sS --fail-with-body -X POST "$PLATFORM_URL/api/v1/ingest/releases" \
+            -H "Authorization: Bearer $OIDC" -H 'Content-Type: application/json' --data-binary @"$RUNNER_TEMP/ingest.json"
+
+      - name: Post-release verification
+        if: ${{ !inputs.dry-run }}
+        env:
+          SITE_PATH: ${{ steps.v.outputs.site_path }}
+          CHANNEL: ${{ steps.v.outputs.release_channel }}
+        run: |
+          set -euo pipefail
+          V="${TAG#v}"
+          check() { curl -sf "https://yallapps.github.io/$SITE_PATH/$1?verify=$RANDOM" | jq -r .version; }
+          files="beta.json"; [ "$CHANNEL" = stable ] && files="beta.json latest.json"
+          for f in $files; do
+            for i in $(seq 1 30); do
+              got=$(check "$f" || true)
+              [ "$got" = "$V" ] && { echo "OK $f = $V"; continue 2; }
+              sleep 30
+            done
+            echo "::error::https://yallapps.github.io/$SITE_PATH/$f still announces '$got' instead of $V after 15 min"; exit 1
+          done
