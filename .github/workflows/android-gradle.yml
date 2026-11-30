@@ -244,6 +244,8 @@ jobs:
           BASE="${V%%-rc*}"
           FILE=$(jq -r '.[0].file' <<< "$ASSETS"); FIXED=$(jq -r '.[0].fixedFile' <<< "$ASSETS")
           H="${HEADER//\{file\}/$FILE}"; H="${H//\{fixedFile\}/$FIXED}"; H="${H//\{cert\}/$CERT}"; H="${H//\{version\}/$V}"
+          # A YAML "|" block ends with a newline: drop trailing newlines so exactly one blank line precedes "What's new".
+          while [[ "$H" == *$'\n' ]]; do H="${H%$'\n'}"; done
           {
             printf '%s\n' "$H"
             echo
