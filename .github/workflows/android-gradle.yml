@@ -339,7 +339,7 @@ jobs:
           set -euo pipefail
           git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/yallapps/yallapps.github.io.git" "$RUNNER_TEMP/site"
           $CLI site-update --registry "$REGISTRY" --app "$APP" --tag "$TAG" --sums dist/SHA256SUMS.txt \
-            --changelog CHANGELOG.md --site "$RUNNER_TEMP/site" ${STATS_ENDPOINT:+--stats-endpoint "$STATS_ENDPOINT"}
+            --changelog CHANGELOG.md --site "$RUNNER_TEMP/site" ${STATS_ENDPOINT:+--stats-endpoint "$STATS_ENDPOINT"} | tee "$RUNNER_TEMP/manifest.json"
           cd "$RUNNER_TEMP/site"
           git config user.name "yallapps-bot[bot]"
           git config user.email "362347226+yallapps-bot[bot]@users.noreply.github.com"
@@ -369,8 +369,9 @@ jobs:
               const fs = require("fs"); const a = JSON.parse(fs.readFileSync(0, "utf8"));
               const sums = Object.fromEntries(fs.readFileSync("dist/SHA256SUMS.txt", "utf8").trim().split("\n").map((l) => l.trim().split(/\s+\*?/).reverse()));
               console.log(JSON.stringify(a.map((x) => ({ ...x, sizeBytes: fs.statSync("dist/" + x.fileName).size, sha256: sums[x.fileName] }))));')
-          jq -n --arg app "$APP" --arg tag "$TAG" --arg sha "$GITHUB_SHA" --rawfile notes "$RUNNER_TEMP/notes.md" --argjson artifacts "$ARTIFACTS" \
-            '{appId: $app, tag: $tag, commitSha: $sha, notes: $notes, artifacts: $artifacts}' > "$RUNNER_TEMP/ingest.json"
+          # notes and publishedAt come from the manifest written to the site: /api/v1/compat must serve the same bytes.
+          jq -n --arg app "$APP" --arg tag "$TAG" --arg sha "$GITHUB_SHA" --slurpfile m "$RUNNER_TEMP/manifest.json" --argjson artifacts "$ARTIFACTS" \
+            '{appId: $app, tag: $tag, commitSha: $sha, publishedAt: $m[0].published, notes: $m[0].notes, artifacts: $artifacts}' > "$RUNNER_TEMP/ingest.json"
           curl -sS --fail-with-body -X POST "$PLATFORM_URL/api/v1/ingest/releases" \
             -H "Authorization: Bearer $OIDC" -H 'Content-Type: application/json' --data-binary @"$RUNNER_TEMP/ingest.json"
 
